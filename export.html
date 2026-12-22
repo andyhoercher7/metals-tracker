@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<title>Export photos</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>body{margin:0;background:#0f0f0f;color:#e8e8e8;font:17px/1.5 system-ui,sans-serif}main{max-width:520px;margin:0 auto;padding:40px 20px}h1{color:#f5c518;font-size:28px;margin:0 0 12px}button,a.b{display:block;width:100%;box-sizing:border-box;padding:15px;border:0;border-radius:10px;background:#f5c518;color:#000;font:600 17px system-ui;text-align:center;text-decoration:none;cursor:pointer;margin:20px 0}button:disabled{opacity:.5}[hidden]{display:none!important}progress{width:100%;height:14px}#msg{white-space:pre-wrap}</style></head>
+<body><main><h1>Export photos</h1>
+<p>Saves every photo at full size, plus your item list, in one file. Nothing in your tracker is changed. Keep this page open until it finishes.</p>
+<button id="go" disabled>Export everything</button><a class="b" id="signin" href="./" hidden>Sign in to the tracker first</a>
+<progress id="bar" max="1" value="0" hidden></progress><p id="msg">Checking your sign-in</p></main>
+<script>
+const sb=supabase.createClient('https://wgnhdguklxewazkfhzwe.supabase.co','eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6IndnbmhkZ3VrbHhld2F6a2ZoendlIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk1Mzk3NTEsImV4cCI6MjA5NTExNTc1MX0.0r30Zn3kUkAzLzZ8MjMf2yAw23ft3_ec3fzBe6CzX-0');
+const $=i=>document.getElementById(i),say=t=>{$('msg').textContent=t};let user;
+sb.auth.getSession().then(({data})=>{user=data.session&&data.session.user;$('go').disabled=!user;$('go').hidden=!user;$('signin').hidden=!!user;say(user?'Ready. This downloads about 135 MB, so use Wi-Fi.':'Sign in, then come back to this page in the same browser.')});
+const T=new Uint32Array(256).map((_,n)=>{for(let k=0;k<8;k++)n=n&1?0xEDB88320^(n>>>1):n>>>1;return n>>>0});
+const crc=b=>{let c=~0;for(let i=0;i<b.length;i++)c=T[(c^b[i])&255]^(c>>>8);return ~c>>>0};
+// A plain ZIP with nothing compressed: photos already are.
+function zip(files){
+  const out=[],dir=[];let off=0;
+  for(const f of files){
+    const n=new TextEncoder().encode(f.name),h=(sig,x)=>{
+      const c=sig===0x02014b50,v=new DataView(new ArrayBuffer(c?46:30));let p=0;
+      const w=(b,s)=>{s===4?v.setUint32(p,b,true):v.setUint16(p,b,true);p+=s};
+      w(sig,4);if(c)w(20,2);w(20,2);w(0x800,2);w(0,2);w(0,2);w(0x5d96,2);w(f.crc,4);w(f.size,4);w(f.size,4);w(n.length,2);w(0,2);
+      if(c){w(0,2);w(0,2);w(0,2);w(0,4);w(x,4)}
+      return v.buffer};
+    out.push(h(0x04034b50),n,f.blob);dir.push(h(0x02014b50,off),n);off+=30+n.length+f.size;
+  }
+  const len=dir.reduce((a,b)=>a+b.byteLength,0),e=new DataView(new ArrayBuffer(22));
+  e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,len,true);e.setUint32(16,off,true);
+  return new Blob([...out,...dir,e.buffer],{type:'application/zip'});
+}
+const pack=async(name,blob)=>({name,blob,size:blob.size,crc:crc(new Uint8Array(await blob.arrayBuffer()))});
+$('go').onclick=async()=>{
+  $('go').disabled=true;$('bar').hidden=false;
+  try{
+    const {data:rows,error}=await sb.from('metals_entries').select('*').eq('user_id',user.id);
+    if(error)throw error;
+    const files=[await pack('items.json',new Blob([JSON.stringify(rows.map(({user_id,...r})=>r))]))],bad=[],P=rows.filter(r=>r.photo_url&&!r.photo_url.startsWith('http'));
+    for(let i=0;i<P.length;i++){
+      say('Photo '+(i+1)+' of '+P.length);$('bar').value=i/P.length;let b=null;
+      for(let t=0;t<3&&!b;t++){const r=await sb.storage.from('metals-photos').download(P[i].photo_url);b=r.data;if(!b)await new Promise(z=>setTimeout(z,1500))}
+      if(b)files.push(await pack(P[i].id+'.'+P[i].photo_url.split('.').pop().toLowerCase(),b));else bad.push(P[i].product);
+    }
+    $('bar').value=1;const z=zip(files),a=document.createElement('a');a.href=URL.createObjectURL(z);a.download='asset-tracker-export.zip';document.body.append(a);a.click();
+    say('Done: '+rows.length+' items and '+(files.length-1)+' of '+P.length+' photos, '+(z.size/1048576).toFixed(0)+' MB.\nSaved to your Downloads folder as asset-tracker-export.zip.'+(bad.length?'\n\nThese photos could not be downloaded:\n'+bad.join('\n'):''));
+  }catch(e){say('That did not work: '+(e.message||e)+'\nReload the page and try again.')}
+  $('go').disabled=false;
+};
+</script></body></html>
