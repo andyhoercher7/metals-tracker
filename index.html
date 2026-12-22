@@ -260,8 +260,8 @@ td[data-label="Date"]{white-space:nowrap}
       <button class="btn btn-secondary btn-sm" id="ref-btn" onclick="refreshPrices()">&#8635; Refresh Prices</button>
       <button class="btn btn-secondary btn-sm" onclick="openPremiums()">&#9878; Premiums</button>
       <button class="btn btn-secondary btn-sm" onclick="exportCsv()">&#8681; CSV</button>
-      <button class="btn btn-secondary btn-sm" id="opt-btn" onclick="optimizeAllPhotos()">&#9881; Shrink Photos</button>
       <button class="btn btn-secondary btn-sm" onclick="window.print()">&#128424; Print</button>
+      <button class="btn btn-secondary btn-sm" onclick="openPw()">Password</button>
       <button class="btn btn-secondary btn-sm" onclick="doLogout()">Sign Out</button>
     </div>
   </header>
@@ -421,6 +421,21 @@ td[data-label="Date"]{white-space:nowrap}
   </div>
 </div>
 
+<!-- Password Modal -->
+<div class="modal-overlay" id="pw-modal">
+  <div class="modal">
+    <h2>Change password</h2>
+    <div id="pw-err" class="alert alert-err" style="display:none"></div>
+    <div class="form-group"><label>New password</label><input type="password" id="pw-1" autocomplete="new-password"></div>
+    <div class="form-group"><label>New password again</label><input type="password" id="pw-2" autocomplete="new-password"></div>
+    <div class="hint">At least 12 characters. Use one you have not used anywhere else.</div>
+    <div class="mfoot">
+      <button class="btn btn-secondary" onclick="closeModal('pw-modal')">Cancel</button>
+      <button class="btn btn-primary" style="width:auto" id="pw-btn" onclick="savePw()">Change password</button>
+    </div>
+  </div>
+</div>
+
 <!-- Image viewer -->
 <div class="modal-overlay img-modal" id="img-modal">
   <div class="modal" onclick="closeModal('img-modal')"><img id="img-big" src="" alt=""></div>
@@ -437,7 +452,7 @@ const STALE_DAYS = 365;
 
 let user=null, entries=[], cats=[], catByName={}, premiums={}, tab='all', editId=null,
     sortKey='entry_date', sortDir=-1,
-    spotPrices={}, pendingPhoto=null, existingPhoto=null, invItems=[];
+    spotPrices={}, priceTimes={}, oldPrices=[], pendingPhoto=null, existingPhoto=null, invItems=[];
 
 async function doLogin() {
   const em = document.getElementById('l-email').value.trim();
@@ -451,6 +466,7 @@ async function doLogin() {
 }
 async function doLogout() {
   await sb.auth.signOut(); user=null; entries=[];
+  try { Object.keys(localStorage).filter(k=>k.startsWith('sig:')).forEach(k=>localStorage.removeItem(k)); } catch(_) {}
   document.getElementById('app').style.display='none';
   document.getElementById('login-screen').style.display='flex';
 }
@@ -463,6 +479,7 @@ async function showApp() {
   document.getElementById('app').style.display='flex';
   await loadCats();
   await loadPremiums();
+  loadSavedPrices();
   await loadEntries();
   refreshPrices();   // don't await — the view updates when prices land
 }
@@ -490,24 +507,32 @@ async function loadCats() {
     cats.map(c => '<option value="'+esc(c.name)+'">'+esc(c.name)+'</option>').join('');
 }
 
+// The last good price per metal is kept on this device, so a feed failure shows
+// an older price with its date instead of silently valuing the metal at $0.
+function loadSavedPrices() {
+  try {
+    const c = JSON.parse(localStorage.getItem('spot')||'{}');
+    METALS.forEach(m => { if (c[m] && c[m].p > 0) { spotPrices[m]=c[m].p; priceTimes[m]=c[m].t; } });
+  } catch(_) {}
+}
 async function refreshPrices() {
   const btn = document.getElementById('ref-btn');
   const sp = document.getElementById('spots');
   btn.disabled = true;
   sp.innerHTML = '<div class="spinner"></div>';
+  let fresh = {};
   try {
-    const sess = await sb.auth.getSession();
-    const tok = sess.data.session?.access_token || SB_KEY;
-    const r = await fetch(FN_URL + '?action=spot-prices', { headers: { Authorization: 'Bearer ' + tok } });
-    const spotData = await r.json();
-    if (spotData.error) throw new Error(spotData.error);
-    spotPrices = spotData;
-  } catch(e) {
-    sp.innerHTML = '<span style="color:#e55;font-size:.78rem" title="'+esc(e.message)+'">Price fetch failed</span>';
-    btn.disabled = false;
-    renderSummary(); renderTable();
-    return;
-  }
+    const r = await fetch(FN_URL + '?action=spot-prices', { headers: { Authorization: 'Bearer ' + SB_KEY } });
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    fresh = d;
+  } catch(e) { console.error(e); }
+  METALS.forEach(m => { if (fresh[m] > 0) { spotPrices[m]=fresh[m]; priceTimes[m]=Date.now(); } });
+  oldPrices = METALS.filter(m => !(fresh[m] > 0));
+  try {
+    const c={}; METALS.forEach(m => { if (spotPrices[m]) c[m]={p:spotPrices[m],t:priceTimes[m]}; });
+    localStorage.setItem('spot', JSON.stringify(c));
+  } catch(_) {}
   renderSpots(); renderSummary(); renderTable();
   btn.disabled = false;
 }
@@ -518,14 +543,15 @@ function renderSpots() {
     const pp = premiumPct(m);
     return '<div class="spot-item"><span class="spot-label">'+sy[m]+'</span>'
       + '<span class="spot-value">$'+f2(spotPrices[m])+'</span>'
-      + (pp ? '<span class="spot-prem">+'+(+pp.toFixed(1))+'%</span>' : '') + '</div>';
+      + (pp ? '<span class="spot-prem">+'+(+pp.toFixed(1))+'%</span>' : '')
+      + (oldPrices.includes(m) ? '<span class="stale">'+new Date(priceTimes[m]).toLocaleDateString('en-US',{month:'short',day:'numeric'})+' price</span>' : '') + '</div>';
   }).join('');
   sp.innerHTML = items || '<span style="color:#555;font-size:.78rem">Prices unavailable</span>';
 }
 
 async function loadEntries() {
   const { data, error } = await sb.from('metals_entries').select('*').eq('user_id', user.id).order('entry_date', { ascending: false });
-  if (error) { console.error(error); return; }
+  if (error) { alert('Could not load your items: '+error.message); return; }
   entries = data || []; renderSummary(); renderTable();
 }
 
@@ -570,6 +596,37 @@ function premiumOverSpot(e) {
   if (!oz || !cost || !spot) return null;
   const melt = oz * spot;
   return { melt, abs: cost - melt, pct: (cost - melt) / melt * 100 };
+}
+
+// A gain needs both a real cost and a real value. Counting a gift, or an item
+// whose cost was never entered, as if it cost $0 turns its whole value into
+// profit, so those are totalled separately and never enter the gain.
+function hasCost(e)  { return parseFloat(e.cost) > 0; }
+function isPriced(e) {
+  if ((e.valuation_method||'spot') !== 'spot') return true;
+  return !!(parseFloat(e.mkt_price_per_oz) || spotPrices[e.metal]);
+}
+function totals(list) {
+  const t = { val:0, cost:0, gain:0, base:0, noCost:0, noCostVal:0, unpriced:0 };
+  list.forEach(e => {
+    const v = entryValue(e), c = parseFloat(e.cost)||0;
+    t.val += v; t.cost += c;
+    if (!isPriced(e)) t.unpriced++;
+    else if (!hasCost(e)) { t.noCost++; t.noCostVal += v; }
+    else { t.gain += v-c; t.base += c; }
+  });
+  return t;
+}
+function gainText(t) {
+  const s = t.gain>=0 ? '+' : '-';
+  return s+'$'+f2(Math.abs(t.gain))+' ('+s+Math.abs(t.gain/t.base*100).toFixed(1)+'%)';
+}
+function gainStats(t) {
+  let h = '';
+  if (t.base>0) h += '<div class="stat"><label>Gain/Loss</label><span class="'+(t.gain>=0?'pos':'neg')+'">'+gainText(t)+'</span></div>';
+  if (t.noCost) h += '<div class="stat"><label>No cost entered</label><span>'+t.noCost+' &middot; $'+f2(t.noCostVal)+'</span></div>';
+  if (t.unpriced) h += '<div class="stat"><label>No price available</label><span style="color:var(--amber)">'+t.unpriced+'</span></div>';
+  return h;
 }
 
 function isStale(e) {
@@ -630,15 +687,12 @@ function setSort(key) {
 function metalCard(m, me) {
       if (!me.length) return '';
       const oz = me.reduce((s,e)=>s+(parseFloat(e.oz)||0),0);
-      const cost = me.reduce((s,e)=>s+(parseFloat(e.cost)||0),0);
-      const val = me.reduce((s,e)=>s+entryValue(e),0);
-      const g = val-cost, gc = g>=0?'pos':'neg', gs = g>=0?'+':'-';
-      const pct = cost>0 ? Math.abs(g/cost*100).toFixed(1) : '0.0';
+      const t = totals(me), cost = t.cost, val = t.val;
       let h = '<div class="card '+m+'"><h3>'+m+'</h3><div class="oz">'+oz.toFixed(3)+' <span>troy oz</span></div>';
       if (spotPrices[m]) h += '<div class="stat"><label>Spot</label><span>$'+f2(spotPrices[m])+'/oz</span></div>';
       h += '<div class="stat"><label>Est. Value</label><span>$'+f2(val)+'</span></div>';
       h += '<div class="stat"><label>Cost Basis</label><span>$'+f2(cost)+'</span></div>';
-      if (val>0 && cost>0) h += '<div class="stat"><label>Gain/Loss</label><span class="'+gc+'">'+gs+'$'+f2(Math.abs(g))+' ('+gs+pct+'%)</span></div>';
+      h += gainStats(t);
       return h + '</div>';
 }
 
@@ -646,10 +700,7 @@ function metalCard(m, me) {
 // of detail you want on demand, not five boxes to scroll past on a phone.
 function metalsRollupCard(me) {
       if (!me.length) return '';
-      const cost = me.reduce((s,e)=>s+(parseFloat(e.cost)||0),0);
-      const val = me.reduce((s,e)=>s+entryValue(e),0);
-      const g = val-cost, gc = g>=0?'pos':'neg', gs = g>=0?'+':'-';
-      const pct = cost>0 ? Math.abs(g/cost*100).toFixed(1) : '0.0';
+      const t = totals(me), cost = t.cost, val = t.val;
       const held = METALS.filter(m => me.some(e => e.metal===m));
       let h = '<div class="card gold rollup'+(metalsOpen?' open':'')+'" onclick="toggleMetals()"'
         + ' role="button" tabindex="0" aria-expanded="'+(metalsOpen?'true':'false')+'"'
@@ -658,7 +709,7 @@ function metalsRollupCard(me) {
       h += '<div class="oz">$'+f2(val)+' <span>est. value</span></div>';
       h += '<div class="stat"><label>Metals</label><span>'+held.length+'</span></div>';
       h += '<div class="stat"><label>Cost Basis</label><span>$'+f2(cost)+'</span></div>';
-      if (val>0 && cost>0) h += '<div class="stat"><label>Gain/Loss</label><span class="'+gc+'">'+gs+'$'+f2(Math.abs(g))+' ('+gs+pct+'%)</span></div>';
+      h += gainStats(t);
       h += '<div class="rollup-hint">'+(metalsOpen?'Tap to hide':'Tap for gold, silver, copper…')+'</div>';
       return h + '</div>';
 }
@@ -675,15 +726,13 @@ function metalSection(me) {
 
 function categoryCard(c, i, ce) {
       if (!ce.length) return '';
-      const cost = ce.reduce((s,e)=>s+(parseFloat(e.cost)||0),0);
-      const val = ce.reduce((s,e)=>s+entryValue(e),0);
-      const g = val-cost, gc = g>=0?'pos':'neg', gs = g>=0?'+':'-';
+      const t = totals(ce), cost = t.cost, val = t.val;
       const nStale = ce.filter(isStale).length;
       let h = '<div class="card c'+(i%6)+'"><h3>'+esc(c.name)+'</h3>';
       h += '<div class="oz">$'+f2(val)+' <span>est. value</span></div>';
       h += '<div class="stat"><label>Items</label><span>'+ce.length+'</span></div>';
       h += '<div class="stat"><label>Cost Basis</label><span>$'+f2(cost)+'</span></div>';
-      if (val>0 && cost>0) h += '<div class="stat"><label>Gain/Loss</label><span class="'+gc+'">'+gs+'$'+f2(Math.abs(g))+'</span></div>';
+      h += gainStats(t);
       if (nStale) h += '<div class="stat"><label>Needs revaluing</label><span style="color:var(--amber)">'+nStale+'</span></div>';
       return h + '</div>';
 }
@@ -719,34 +768,36 @@ function renderSummary() {
       .join('');
   }
 
-  // Totals + how trustworthy they are
-  let tv=0, tc=0, live=0, manual=0, atCost=0, nStale=0;
+  // Totals + how trustworthy they are. Raw metal and the premium added on top
+  // are separate figures: only the first is a live market price.
+  const all = totals(entries);
+  let melt=0, prem=0, manual=0, atCost=0, nStale=0;
   entries.forEach(e => {
-    const v = entryValue(e);
-    tv += v; tc += parseFloat(e.cost)||0;
-    const m = e.valuation_method || 'spot';
-    if (m==='spot') live += v; else if (m==='cost') atCost += v; else manual += v;
+    const v = entryValue(e), m = e.valuation_method || 'spot';
+    if (m==='spot' && !parseFloat(e.mkt_price_per_oz)) {
+      const raw = (parseFloat(e.oz)||0) * (spotPrices[e.metal]||0);
+      melt += raw; prem += v-raw;
+    } else if (m==='cost') atCost += v; else manual += v;
     if (isStale(e)) nStale++;
   });
-  document.getElementById('ptotal').textContent = '$'+f2(tv);
+  document.getElementById('ptotal').textContent = '$'+f2(all.val);
   const ge = document.getElementById('pgain');
-  if (tv > 0 && tc > 0) {
-    const g=tv-tc, s=g>=0?'+':'-';
-    ge.textContent = s+'$'+f2(Math.abs(g))+' ('+(g/tc*100).toFixed(1)+'%) vs cost';
-    ge.className = 'portfolio-gain '+(g>=0?'pos':'neg');
+  if (all.base > 0) {
+    ge.textContent = gainText(all)+' vs cost';
+    ge.className = 'portfolio-gain '+(all.gain>=0?'pos':'neg');
   } else ge.textContent='';
 
-  // These chips split the total by how trustworthy each part is. With only one
-  // bucket in play the split says nothing and just repeats the headline figure,
-  // so it is dropped - the revalue warning still stands on its own.
   const buckets = [
-    ['Priced live today', live],
+    ['Metal at spot', melt],
+    ['Premium added', prem],
     ['Your estimates', manual],
     ['Held at cost', atCost],
   ].filter(b => Math.abs(b[1]) >= 0.005);
   const chips = buckets.length > 1
     ? buckets.map(b => [b[0], '$'+f2(b[1]), false])
     : [];
+  if (all.noCost) chips.push(['No cost entered, not in gain', all.noCost+(all.noCost===1?' item':' items')+' \u00b7 $'+f2(all.noCostVal), false]);
+  if (all.unpriced) chips.push(['No price, counted as $0', all.unpriced+(all.unpriced===1?' item':' items'), true]);
   if (nStale) chips.push(['Needs revaluing', nStale+(nStale===1?' item':' items'), true]);
   document.getElementById('bstrip').innerHTML = chips
     .map(c => '<div class="basis-chip'+(c[2]?' warn':'')+'"><span class="bl">'+c[0]+'</span><span class="bv">'+c[1]+'</span></div>')
@@ -778,7 +829,7 @@ function renderTable() {
     const ph = e.photo_url
       ? (e.photo_url.startsWith('http')
           ? '<img class="thumb" src="'+esc(e.photo_url)+'" onclick="event.stopPropagation();viewImg(\''+esc(e.photo_url)+'\')" loading="lazy">'
-          : '<img class="thumb" alt="" data-path="'+esc(e.photo_url)+'" loading="lazy">')
+          : '<img class="thumb" alt="" data-path="'+esc(e.photo_url)+'" onclick="event.stopPropagation();openPhoto(this.dataset.path)">')
       : '<div class="nophoto">-</div>';
     // The metal badge rides with the item name so it survives the collapsed
     // phone row; the category badge is dropped when every item shares one.
@@ -805,7 +856,7 @@ function renderTable() {
   markSortedHeader();
 
   // Draw each row's 48px thumbnail, never the full photo
-  list.filter(e=>e.photo_url && !e.photo_url.startsWith('http')).forEach(e => showThumb(e.photo_url));
+  drawThumbs(list.filter(e=>e.photo_url && !e.photo_url.startsWith('http')).map(e=>e.photo_url));
 }
 function detailSummary(e) {
   const d = e.details || {};
@@ -839,29 +890,60 @@ function thumbPath(p) {
 // Reusing the URL is the point: a fresh signature every render means a fresh
 // URL, which means the browser cache never hits and every photo is paid for
 // again.
-async function signedUrl(path) {
-  const key = 'sig:'+path;
+function cachedUrl(path) {
   try {
-    const hit = JSON.parse(localStorage.getItem(key)||'null');
+    const hit = JSON.parse(localStorage.getItem('sig:'+path)||'null');
     if (hit && hit.exp > Date.now()) return hit.url;
   } catch(_) {}
+  return null;
+}
+function rememberUrl(path, url) {
+  try { localStorage.setItem('sig:'+path, JSON.stringify({url, exp:Date.now()+URL_REUSE})); } catch(_) {}
+}
+async function signedUrl(path) {
+  const hit = cachedUrl(path);
+  if (hit) return hit;
   const { data } = await sb.storage.from('metals-photos').createSignedUrl(path, URL_TTL);
   if (!data?.signedUrl) return null;
-  try { localStorage.setItem(key, JSON.stringify({url:data.signedUrl, exp:Date.now()+URL_REUSE})); } catch(_) {}
+  rememberUrl(path, data.signedUrl);
   return data.signedUrl;
 }
-async function showThumb(path) {
-  const sel = 'img.thumb[data-path="'+path.replace(/"/g,'\\"')+'"]';
-  const apply = url => document.querySelectorAll(sel).forEach(img => {
-    img.src = url;
-    img.onclick = ev => { ev.stopPropagation(); openPhoto(path); };
+function setThumb(path, url) {
+  document.querySelectorAll('img.thumb[data-path="'+CSS.escape(path)+'"]').forEach(img => { img.src = url; });
+}
+const noThumb = new Set();      // photos known to have no thumbnail yet
+let thumbWatch = null;
+// One request signs every thumbnail that is not already cached.
+async function drawThumbs(paths) {
+  const need = [];
+  paths = [...new Set(paths)];
+  paths.forEach(p => {
+    const u = cachedUrl(thumbPath(p));
+    if (u) setThumb(p, u); else if (!noThumb.has(p)) need.push(p);
   });
-  const turl = await signedUrl(thumbPath(path));
-  if (!turl) return;
-  const probe = new Image();
-  probe.onload  = () => apply(turl);
-  probe.onerror = () => backfillThumb(path).then(u => { if (u) apply(u); });
-  probe.src = turl;
+  if (need.length) {
+    const { data, error } = await sb.storage.from('metals-photos').createSignedUrls(need.map(thumbPath), URL_TTL);
+    if (error || !data) return;
+    data.forEach((d,i) => {
+      if (d.signedUrl && !d.error) { rememberUrl(thumbPath(need[i]), d.signedUrl); setThumb(need[i], d.signedUrl); }
+      else noThumb.add(need[i]);
+    });
+  }
+  // Build missing thumbnails only for rows actually scrolled into view.
+  if (thumbWatch) thumbWatch.disconnect();
+  thumbWatch = new IntersectionObserver(es => es.forEach(x => {
+    if (!x.isIntersecting) return;
+    thumbWatch.unobserve(x.target); queueThumb(x.target.dataset.path);
+  }), { rootMargin:'200px' });
+  document.querySelectorAll('img.thumb[data-path]').forEach(img => { if (noThumb.has(img.dataset.path)) thumbWatch.observe(img); });
+}
+// One at a time: decoding dozens of full photos at once can crash a phone tab.
+const queued = new Set();
+let thumbChain = Promise.resolve();
+function queueThumb(path) {
+  if (queued.has(path)) return;
+  queued.add(path);
+  thumbChain = thumbChain.then(() => backfillThumb(path)).then(u => { if (u) { noThumb.delete(path); setThumb(path, u); } });
 }
 // Tapping a thumbnail is the only thing that downloads the full photo.
 async function openPhoto(path) {
@@ -869,47 +951,23 @@ async function openPhoto(path) {
   if (u) viewImg(u);
 }
 // A photo uploaded before thumbnails existed has none. Download the full image
-// once, write the thumbnail, and shrink the original in place if it was
-// uploaded before browser-side compression existed - several are 3MB+. Every
-// view after this one is cheap.
+// once and write a thumbnail beside it. The original is never modified.
 async function backfillThumb(path) {
   try {
     const full = await signedUrl(path);
     if (!full) return null;
-    const blob = await (await fetch(full)).blob();
+    const res = await fetch(full);
+    if (!res.ok) return null;
+    const blob = await res.blob();
     const file = new File([blob],'p.jpg',{type:blob.type||'image/jpeg'});
-    const tp = thumbPath(path);
     const small = await compressImage(file, 256, 0.7, true);
+    if (small === file) return full;            // could not be decoded: show the original
+    const tp = thumbPath(path);
     const { error } = await sb.storage.from('metals-photos')
       .upload(tp, small, { contentType:'image/jpeg', cacheControl:FOREVER, upsert:true });
-    if (error) return null;
-    try { localStorage.removeItem('sig:'+tp); } catch(_) {}
-    if (file.size > 400*1024) {
-      const lean = await compressImage(file);
-      if (lean.size < file.size) {
-        await sb.storage.from('metals-photos')
-          .upload(path, lean, { contentType:'image/jpeg', cacheControl:FOREVER, upsert:true });
-      }
-    }
+    if (error) return URL.createObjectURL(small);
     return await signedUrl(tp);
   } catch(_) { return null; }
-}
-// One-time pass over every stored photo, for the ones already uploaded before
-// any of this existed. Safe to run again: a photo that is already small and
-// already has a thumbnail costs one download and no upload.
-async function optimizeAllPhotos() {
-  const btn = document.getElementById('opt-btn');
-  const paths = [...new Set(entries.filter(e=>e.photo_url && !e.photo_url.startsWith('http')).map(e=>e.photo_url))];
-  if (!paths.length) { alert('No stored photos to shrink.'); return; }
-  if (!confirm('Rebuild thumbnails and shrink '+paths.length+' stored photos? This downloads each one once and can take a few minutes.')) return;
-  btn.disabled = true;
-  for (let i=0; i<paths.length; i++) {
-    btn.textContent = 'Shrinking '+(i+1)+'/'+paths.length;
-    await backfillThumb(paths[i]);
-  }
-  btn.disabled = false; btn.textContent = '\u2699 Shrink Photos';
-  renderTable();
-  alert('Done. '+paths.length+' photos processed.');
 }
 // Shrink in the browser before upload: a 4MB phone photo becomes ~200KB, so
 // the free 1GB of storage holds thousands of items instead of ~250.
@@ -941,7 +999,7 @@ async function uploadPhoto(f,uid) {
   if (error) throw error;
   try {
     const t = await compressImage(out, 256, 0.7, true);
-    await sb.storage.from('metals-photos')
+    if (t !== out) await sb.storage.from('metals-photos')
       .upload(thumbPath(path), t, {contentType:'image/jpeg', cacheControl:FOREVER, upsert:true});
   } catch(_) {}   // a missing thumbnail is rebuilt the first time the row is drawn
   return path;
@@ -981,12 +1039,12 @@ function onMethodChange() {
 function openAdd() {
   editId=null; existingPhoto=null; pendingPhoto=null;
   document.getElementById('mtitle').textContent='Add Item';
-  document.getElementById('f-date').value=new Date().toISOString().split('T')[0];
+  document.getElementById('f-date').value=todayLocal();
   document.getElementById('f-category').value = (tab!=='all' && catByName[tab]) ? tab : (cats[0]||{}).name || '';
   document.getElementById('f-metal').value='silver';
   ['f-product','f-oz','f-cost','f-dealer','f-note','f-value','f-valsrc','f-mktprice'].forEach(id=>document.getElementById(id).value='');
   document.getElementById('f-qty').value='1';
-  document.getElementById('f-valdate').value=new Date().toISOString().split('T')[0];
+  document.getElementById('f-valdate').value=todayLocal();
   document.getElementById('f-photo').value='';
   document.getElementById('f-prev').style.display='none';
   document.getElementById('merr').style.display='none';
@@ -1035,7 +1093,7 @@ async function saveEntry() {
   const num = id => { const v=parseFloat(document.getElementById(id).value); return isFinite(v)?v:null; };
   const row = {
     user_id:user.id, category:cat,
-    entry_date:document.getElementById('f-date').value || new Date().toISOString().split('T')[0],
+    entry_date:document.getElementById('f-date').value || todayLocal(),
     product:document.getElementById('f-product').value.trim(),
     metal: c.is_metal ? document.getElementById('f-metal').value : null,
     oz: c.is_metal ? (num('f-oz')||0) : null,
@@ -1065,7 +1123,8 @@ async function saveEntry() {
 async function delEntry(id) {
   if(!confirm('Delete this item?'))return;
   const{error}=await sb.from('metals_entries').delete().eq('id',id).eq('user_id',user.id);
-  if(!error) await loadEntries();
+  if(error){alert('Could not delete: '+error.message);return;}
+  await loadEntries();
 }
 
 // ── CSV export: a schedule of assets for insurance or estate records ────────
@@ -1088,7 +1147,7 @@ function exportCsv() {
     .map(r => r.map(v => '"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\r\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([csv], {type:'text/csv;charset=utf-8'}));
-  a.download = 'assets-'+new Date().toISOString().split('T')[0]+'.csv';
+  a.download = 'assets-'+todayLocal()+'.csv';
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(()=>URL.revokeObjectURL(a.href), 2000);
 }
@@ -1147,7 +1206,7 @@ async function parseInv() {
       if(!text) throw new Error('Paste invoice text first.');
     }
     btn.textContent = 'Extracting...';
-    const r=await fetch(FN_URL+'?action=parse-invoice',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tok},body:JSON.stringify({text})});
+    const r=await fetch(FN_URL+'?action=parse-invoice',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tok},body:JSON.stringify({text, today:todayLocal()})});
     const d=await r.json();
     if(d.error) throw new Error(d.error);
     if(!d.items||!d.items.length) throw new Error('No items found. Make sure the product lines are included, not just the column headers.');
@@ -1178,7 +1237,7 @@ async function saveInv() {
   try {
     const rows=invItems.map(item=>({
       user_id:user.id, category:'Precious Metals', valuation_method:'spot',
-      entry_date:item.entry_date||new Date().toISOString().split('T')[0],
+      entry_date:item.entry_date||todayLocal(),
       metal:item.metal||'silver', product:item.product||'',
       oz:parseFloat(item.oz)||0, quantity:1,
       cost:parseFloat(item.cost)||0, dealer:item.dealer||'',
@@ -1189,6 +1248,27 @@ async function saveInv() {
     closeModal('inv-modal'); await loadEntries();
   } catch(e){err.textContent=e.message;err.style.display='block';}
   btn.disabled=false; btn.textContent='Save All';
+}
+
+// ── Password ────────────────────────────────────────────────────────────────
+function openPw() {
+  ['pw-1','pw-2'].forEach(id=>document.getElementById(id).value='');
+  document.getElementById('pw-err').style.display='none';
+  document.getElementById('pw-modal').classList.add('open');
+}
+async function savePw() {
+  const a=document.getElementById('pw-1').value, b=document.getElementById('pw-2').value;
+  const err=document.getElementById('pw-err'), btn=document.getElementById('pw-btn');
+  const fail=m=>{err.textContent=m;err.style.display='block';};
+  err.style.display='none';
+  if (a.length<12) return fail('Use at least 12 characters.');
+  if (a!==b) return fail('The two passwords do not match.');
+  btn.disabled=true;
+  const { error } = await sb.auth.updateUser({ password:a });
+  if (error) { btn.disabled=false; return fail(error.message); }
+  await sb.auth.signOut({ scope:'others' });
+  btn.disabled=false;
+  closeModal('pw-modal'); alert('Password changed. Other devices will need to sign in again.');
 }
 
 // ── Premium editor ──────────────────────────────────────────────────────────
@@ -1213,7 +1293,7 @@ async function savePremiums() {
   const btn = document.getElementById('prem-save-btn');
   const err = document.getElementById('prem-err');
   err.style.display='none';
-  const today = new Date().toISOString().split('T')[0];
+  const today = todayLocal();
   const rows = METALS.map(m => {
     const v = parseFloat(document.getElementById('pp-'+m).value);
     return { metal:m, premium_pct: isFinite(v) ? v : 0,
@@ -1259,6 +1339,12 @@ function fmtQty(n){
   const v = parseFloat(n);
   if(!isFinite(v)) return '-';
   return String(parseFloat(v.toFixed(3)));
+}
+// The local calendar date. toISOString() is UTC, so after 7pm in New York it
+// already reads tomorrow.
+function todayLocal(){
+  const d=new Date();
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
 }
 function f2(n){return parseFloat(n||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});}
 function esc(s){return(s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}

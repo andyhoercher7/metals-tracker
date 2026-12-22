@@ -9,16 +9,20 @@ const CORS = {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...CORS } });
 
-// The anon key is public and is itself a valid JWT, so "has a bearer token" is
-// not a real check. Require a signed-in user before spending Anthropic credits:
-// without this, anyone who learns the function URL can run up the API bill.
-function isSignedIn(req: Request): boolean {
+// This function is deployed without gateway JWT checks, so it has to verify the
+// caller itself. Reading the token's payload is not verification: anyone can
+// type one. Ask Supabase Auth whether the token is real, then require the owner,
+// because a stranger who registers an account would also hold a real token.
+const OWNER_ID = '4270c142-ea84-4362-8b18-597eb88229b0';
+async function isOwner(req: Request): Promise<boolean> {
   try {
-    const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
-    const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
-    if (payload.role !== 'authenticated') return false;
-    if (payload.exp && Date.now() / 1000 > payload.exp) return false;
-    return true;
+    const authorization = req.headers.get('authorization') || '';
+    if (!authorization) return false;
+    const r = await fetch(`${Deno.env.get('SUPABASE_URL')}/auth/v1/user`, {
+      headers: { authorization, apikey: Deno.env.get('SUPABASE_ANON_KEY') || '' },
+    });
+    if (!r.ok) return false;
+    return (await r.json())?.id === OWNER_ID;
   } catch {
     return false;
   }
@@ -67,34 +71,37 @@ serve(async (req) => {
   // document the user supplied, and the app shows every row for review before
   // anything is saved. It is never asked what something is worth.
   if (action === 'parse-invoice' && req.method === 'POST') {
-    if (!isSignedIn(req)) return json({ error: 'Sign in required.', items: [] }, 401);
+    if (!(await isOwner(req))) return json({ error: 'Sign in required.', items: [] }, 401);
     const ANTHROPIC_API_KEY = Deno.env.get('ANTHROPIC_API_KEY') || '';
     if (!ANTHROPIC_API_KEY) return json({ error: 'ANTHROPIC_API_KEY not configured.', items: [] }, 500);
     try {
-      const { text } = await req.json();
+      const { text, today: clientToday } = await req.json();
       if (typeof text !== 'string' || !text.trim()) return json({ error: 'No invoice text supplied.', items: [] }, 400);
       // Cap the input so a huge paste cannot run up a large bill.
-      const body = text.slice(0, 20000);
-      const today = new Date().toISOString().split('T')[0];
+      // Refuse rather than trim: a silent cut would drop line items.
+      if (text.length > 60000) return json({ error: 'That invoice is too long to read in one go. Paste just the product lines.', items: [] }, 400);
+      const body = text;
+      const today = /^\d{4}-\d{2}-\d{2}$/.test(clientToday || '') ? clientToday : new Date().toISOString().split('T')[0];
       const resp = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
         headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
         body: JSON.stringify({
           model: 'claude-sonnet-4-6',
-          max_tokens: 2048,
+          max_tokens: 8192,
           messages: [{
             role: 'user',
-            content: `Extract all precious metals line items from this invoice. Copy the figures as printed — do not estimate, infer, or fill in a price that is not on the document. For each: metal (gold/silver/copper/platinum/palladium), product name, troy ounces, total cost USD, dealer, date (default ${today}). Return ONLY a JSON array: [{"entry_date":"YYYY-MM-DD","metal":"","product":"","oz":0,"cost":0,"dealer":""}]. No other text.\n\n${body}`
+            content: `Extract all precious metals line items from this invoice. Copy the figures as printed — do not estimate, infer, or fill in a price that is not on the document. For each: metal (gold/silver/copper/platinum/palladium), product name, total troy ounces for the line, total cost USD, dealer, date (default ${today}). Weights must be in troy ounces, multiplied by the quantity ordered. Convert when the product is not sold by the troy ounce: 1 AVDP oz = 0.911458 troy oz, 1 AVDP pound = 14.5833 troy oz, 1 gram = 0.0321507 troy oz. Return ONLY a JSON array: [{"entry_date":"YYYY-MM-DD","metal":"","product":"","oz":0,"cost":0,"dealer":""}]. No other text.\n\n${body}`
           }]
         })
       });
       const data = await resp.json();
       if (data.error) return json({ error: data.error.message, items: [] }, 500);
+      if (data.stop_reason === 'max_tokens') return json({ error: 'That invoice has too many items to read in one go. Paste it in two halves.', items: [] }, 422);
       let replyText = '';
       for (const block of (data.content || [])) if (block.type === 'text') replyText += block.text;
       const arrMatch = replyText.match(/\[[\s\S]*\]/);
       if (arrMatch) {
-        try { return json({ items: JSON.parse(arrMatch[0]) }); } catch { /* fall through */ }
+        try { return json({ items: JSON.parse(arrMatch[0]) }); } catch { return json({ error: 'The invoice could not be read cleanly. Try again, or paste just the product lines.', items: [] }, 502); }
       }
       return json({ items: [] });
     } catch (e) {
